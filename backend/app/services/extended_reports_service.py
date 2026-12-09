@@ -15,6 +15,9 @@ from app.models.attendance import Attendance, Lecture
 from app.models.student import Student, StudentSectionEnrollment
 from app.models.user import Professor
 from app.schemas.attendance import (
+    AttendanceHistoryReportItem,
+    AttendanceHistoryReportResponse,
+    AttendanceTrendPoint,
     DepartmentSettingsResponse,
     FilterAcademicYear,
     FilterContextResponse,
@@ -24,6 +27,7 @@ from app.schemas.attendance import (
     IncompleteClassAlert,
     LectureOut,
     MonthlyDistributionBucket,
+    MonthlyOverviewPoint,
     MonthlyReportResponse,
     MonthlyStudentReportRow,
     ProfessorMarkingHistoryOut,
@@ -31,15 +35,22 @@ from app.schemas.attendance import (
     StudentIndividualReportResponse,
     StudentIndividualSubjectRow,
     StudentMonthlyBreakdownRow,
+    StudentMonthlyReportResponse,
     StudentNoRecordAlert,
     StudentReportInfo,
+    SubjectDetailedReportResponse,
+    SubjectStudentReportRow,
 )
 from app.services.attendance_service import (
     get_professor_subjects,
     list_global_audit_logs,
     serialize_lecture_out,
 )
-from app.services.report_service import LOW_ATTENDANCE_THRESHOLD, build_attendance_reports
+from app.services.report_service import (
+    LOW_ATTENDANCE_THRESHOLD,
+    _FACT_FROM_SQL,
+    build_attendance_reports,
+)
 
 DEPARTMENT_NAME = "Computer Science & Engineering"
 DEPARTMENT_CODE = "CSE"
@@ -593,12 +604,215 @@ def export_student_individual_csv(report: StudentIndividualReportResponse) -> st
     return buf.getvalue()
 
 
-def _classify_monthly_status(pct: float) -> str:
+def _classify_report_status(pct: float, total_lectures: int = 1) -> str:
+    if total_lectures <= 0:
+        return "No Records"
     if pct >= 90.0:
         return "Excellent"
     if pct >= 75.0:
         return "Good"
     return "Shortage"
+
+
+def _build_distribution_buckets(rows: list[Any]) -> list[MonthlyDistributionBucket]:
+    """Compute Excellent / Good / Shortage distribution matching exact student_rows total."""
+    total_students = len(rows)
+    excellent_cnt = sum(1 for r in rows if not r.has_no_records and r.attendance_percentage >= 90.0)
+    good_cnt = sum(
+        1 for r in rows if not r.has_no_records and 75.0 <= r.attendance_percentage < 90.0
+    )
+    shortage_cnt = sum(1 for r in rows if not r.has_no_records and r.attendance_percentage < 75.0)
+    no_rec_cnt = sum(1 for r in rows if r.has_no_records)
+
+    buckets = [
+        MonthlyDistributionBucket(
+            key="EXCELLENT",
+            label="Excellent (>=90%)",
+            count=excellent_cnt,
+            percentage=round((excellent_cnt * 100.0) / total_students, 2) if total_students > 0 else 0.0,
+        ),
+        MonthlyDistributionBucket(
+            key="GOOD",
+            label="Good (75%-89.9%)",
+            count=good_cnt,
+            percentage=round((good_cnt * 100.0) / total_students, 2) if total_students > 0 else 0.0,
+        ),
+        MonthlyDistributionBucket(
+            key="SHORTAGE",
+            label="Shortage (<75%)",
+            count=shortage_cnt,
+            percentage=round((shortage_cnt * 100.0) / total_students, 2) if total_students > 0 else 0.0,
+        ),
+    ]
+    if no_rec_cnt > 0:
+        buckets.append(
+            MonthlyDistributionBucket(
+                key="NO_RECORDS",
+                label="No Records",
+                count=no_rec_cnt,
+                percentage=round((no_rec_cnt * 100.0) / total_students, 2) if total_students > 0 else 0.0,
+            )
+        )
+    return buckets
+
+
+def _query_enrolled_students_for_scope(
+    db: Session,
+    academic_year_id: Optional[int] = None,
+    semester: Optional[int] = None,
+    division: Optional[str] = None,
+    subject_id: Optional[int] = None,
+    professor_id: Optional[int] = None,
+    period_start: Optional[date] = None,
+    period_end: Optional[date] = None,
+) -> list[dict[str, Any]]:
+    """Return active students enrolled in matching section/offering scope so zero-lecture students appear cleanly."""
+    q = (
+        db.query(
+            Student.student_id,
+            Student.enrollment_no,
+            Student.full_name,
+            ClassSection.semester,
+            ClassSection.division,
+        )
+        .join(StudentSectionEnrollment, StudentSectionEnrollment.student_id == Student.student_id)
+        .join(ClassSection, ClassSection.section_id == StudentSectionEnrollment.section_id)
+        .filter(
+            Student.is_active == 1,
+            ClassSection.is_active == 1,
+            StudentSectionEnrollment.enrollment_status != "DROPPED",
+        )
+    )
+    if period_start is not None and period_end is not None:
+        q = q.filter(
+            StudentSectionEnrollment.enrolled_from <= period_end,
+            or_(
+                StudentSectionEnrollment.enrolled_to.is_(None),
+                StudentSectionEnrollment.enrolled_to >= period_start,
+            ),
+        )
+    else:
+        q = q.filter(StudentSectionEnrollment.enrollment_status == "ACTIVE")
+
+    if subject_id is not None or professor_id is not None:
+        q = q.join(SubjectOffering, SubjectOffering.section_id == ClassSection.section_id).filter(
+            SubjectOffering.is_active == 1
+        )
+        if subject_id is not None:
+            q = q.filter(SubjectOffering.subject_id == subject_id)
+        if professor_id is not None:
+            q = q.filter(SubjectOffering.professor_id == professor_id)
+
+    if academic_year_id is not None:
+        q = q.filter(ClassSection.academic_year_id == academic_year_id)
+    if semester is not None:
+        q = q.filter(ClassSection.semester == semester)
+    if division:
+        q = q.filter(ClassSection.division == division.strip().upper())
+
+    rows = (
+        q.distinct()
+        .order_by(ClassSection.semester.asc(), ClassSection.division.asc(), Student.enrollment_no.asc())
+        .all()
+    )
+    return [
+        {
+            "student_id": int(r.student_id),
+            "enrollment_no": r.enrollment_no,
+            "student_name": r.full_name,
+            "semester": int(r.semester),
+            "division": r.division,
+        }
+        for r in rows
+    ]
+
+
+def _query_monthly_overview_series(
+    db: Session,
+    academic_year_id: Optional[int] = None,
+    semester: Optional[int] = None,
+    division: Optional[str] = None,
+    subject_id: Optional[int] = None,
+    professor_id: Optional[int] = None,
+) -> list[MonthlyOverviewPoint]:
+    """Query month-by-month closed-lecture attendance overview across matching academic scope."""
+    clauses = ["l.status = 'CLOSED'", "(st.is_active = 1 OR a.attendance_id IS NOT NULL)"]
+    params: dict[str, Any] = {}
+    if academic_year_id is not None:
+        clauses.append("cs.academic_year_id = :academic_year_id")
+        params["academic_year_id"] = academic_year_id
+    if semester is not None:
+        clauses.append("cs.semester = :semester")
+        params["semester"] = semester
+    if division:
+        clauses.append("cs.division = :division")
+        params["division"] = division.strip().upper()
+    if subject_id is not None:
+        clauses.append("so.subject_id = :subject_id")
+        params["subject_id"] = subject_id
+    if professor_id is not None:
+        clauses.append("so.professor_id = :professor_id")
+        params["professor_id"] = professor_id
+
+    rows = db.execute(
+        text(
+            f"""
+            SELECT
+              YEAR(l.lecture_date) AS yr,
+              MONTH(l.lecture_date) AS mo,
+              COUNT(DISTINCT CASE WHEN a.status = 'PRESENT' THEN CONCAT(l.lecture_id, ':', st.student_id) END) AS present_count,
+              COUNT(DISTINCT CASE WHEN a.status <> 'PRESENT' OR a.attendance_id IS NULL THEN CONCAT(l.lecture_id, ':', st.student_id) END) AS absent_count,
+              ROUND(
+                CASE
+                  WHEN COUNT(DISTINCT CONCAT(l.lecture_id, ':', st.student_id)) = 0 THEN 0.00
+                  ELSE (COUNT(DISTINCT CASE WHEN a.status = 'PRESENT' THEN CONCAT(l.lecture_id, ':', st.student_id) END) * 100.0)
+                       / COUNT(DISTINCT CONCAT(l.lecture_id, ':', st.student_id))
+                END,
+                2
+              ) AS attendance_percentage
+            {_FACT_FROM_SQL}
+            WHERE {' AND '.join(clauses)}
+            GROUP BY YEAR(l.lecture_date), MONTH(l.lecture_date)
+            ORDER BY yr ASC, mo ASC
+            """
+        ),
+        params,
+    ).mappings().all()
+
+    return [
+        MonthlyOverviewPoint(
+            month_key=f"{int(r['yr']):04d}-{int(r['mo']):02d}",
+            month_label=date(int(r["yr"]), int(r["mo"]), 1).strftime("%b %Y"),
+            present_count=int(r["present_count"] or 0),
+            absent_count=int(r["absent_count"] or 0),
+            attendance_percentage=round(float(r["attendance_percentage"] or 0), 2),
+        )
+        for r in rows
+    ]
+
+
+def get_student_monthly_report(
+    db: Session,
+    student_id: int,
+    academic_year_id: Optional[int] = None,
+    professor_id: Optional[int] = None,
+) -> StudentMonthlyReportResponse:
+    """Return individual student's chronological monthly attendance breakdown."""
+    full_rep = get_student_individual_report(
+        db,
+        student_id=student_id,
+        academic_year_id=academic_year_id,
+        professor_id=professor_id,
+    )
+    return StudentMonthlyReportResponse(
+        student=full_rep.student,
+        department_name=full_rep.department_name,
+        academic_year_id=full_rep.academic_year_id,
+        year_label=full_rep.year_label,
+        total_months=len(full_rep.monthly_breakdown),
+        overall_attendance_percentage=full_rep.overall_attendance_percentage,
+        monthly_breakdown=full_rep.monthly_breakdown,
+    )
 
 
 def get_monthly_attendance_report(
@@ -611,7 +825,7 @@ def get_monthly_attendance_report(
     subject_id: Optional[int] = None,
     professor_id: Optional[int] = None,
 ) -> MonthlyReportResponse:
-    """Compute monthly attendance stats, student table, and charts from closed lectures in month."""
+    """Compute monthly attendance stats, student table, shortage list, and charts strictly from selected month."""
     first_day = date(year, month, 1)
     last_day = date(year, month, monthrange(year, month)[1])
     month_label = first_day.strftime("%B %Y")
@@ -650,19 +864,11 @@ def get_monthly_attendance_report(
     open_lectures_count = int(open_q.scalar() or 0)
 
     student_rows: list[MonthlyStudentReportRow] = []
-    excellent_cnt = 0
-    good_cnt = 0
-    shortage_cnt = 0
+    seen_student_section: set[tuple[int, int, str]] = set()
 
     for row in reports.student_wise:
-        status_label = _classify_monthly_status(row.attendance_percentage)
-        if status_label == "Excellent":
-            excellent_cnt += 1
-        elif status_label == "Good":
-            good_cnt += 1
-        else:
-            shortage_cnt += 1
-
+        status_label = _classify_report_status(row.attendance_percentage, row.total_lectures)
+        seen_student_section.add((row.student_id, row.semester, row.division))
         student_rows.append(
             MonthlyStudentReportRow(
                 student_id=row.student_id,
@@ -675,35 +881,67 @@ def get_monthly_attendance_report(
                 absent_lectures=row.absent_lectures,
                 attendance_percentage=row.attendance_percentage,
                 status=status_label,
+                has_no_records=row.total_lectures == 0,
             )
         )
 
+    # Ensure active students enrolled in selected semester/division with 0 lectures in this month still appear cleanly
+    enrolled_scope = _query_enrolled_students_for_scope(
+        db,
+        academic_year_id=academic_year_id,
+        semester=semester,
+        division=division,
+        subject_id=subject_id,
+        professor_id=professor_id,
+        period_start=first_day,
+        period_end=last_day,
+    )
+    for stu in enrolled_scope:
+        key = (stu["student_id"], stu["semester"], stu["division"])
+        if key in seen_student_section:
+            continue
+        seen_student_section.add(key)
+        student_rows.append(
+            MonthlyStudentReportRow(
+                student_id=stu["student_id"],
+                enrollment_no=stu["enrollment_no"],
+                student_name=stu["student_name"],
+                semester=stu["semester"],
+                division=stu["division"],
+                total_lectures=0,
+                present_lectures=0,
+                absent_lectures=0,
+                attendance_percentage=0.0,
+                status="No Records",
+                has_no_records=True,
+            )
+        )
+
+    student_rows.sort(key=lambda r: (r.semester, r.division, r.enrollment_no))
     total_students = len(student_rows)
-    distribution = [
-        MonthlyDistributionBucket(
-            key="EXCELLENT",
-            label="Excellent (>=90%)",
-            count=excellent_cnt,
-            percentage=round((excellent_cnt * 100.0) / total_students, 2) if total_students > 0 else 0.0,
-        ),
-        MonthlyDistributionBucket(
-            key="GOOD",
-            label="Good (75%-89.9%)",
-            count=good_cnt,
-            percentage=round((good_cnt * 100.0) / total_students, 2) if total_students > 0 else 0.0,
-        ),
-        MonthlyDistributionBucket(
-            key="SHORTAGE",
-            label="Shortage (<75%)",
-            count=shortage_cnt,
-            percentage=round((shortage_cnt * 100.0) / total_students, 2) if total_students > 0 else 0.0,
-        ),
-    ]
+    shortage_students = sorted(
+        [
+            r
+            for r in student_rows
+            if not r.has_no_records and r.attendance_percentage < LOW_ATTENDANCE_THRESHOLD
+        ],
+        key=lambda r: (r.attendance_percentage, r.enrollment_no),
+    )
+    distribution = _build_distribution_buckets(student_rows)
 
     present_count = sum(d.present_count for d in reports.date_wise)
     absent_count = sum(d.absent_count for d in reports.date_wise)
     total_entries = present_count + absent_count
     avg_pct = round((present_count * 100.0) / total_entries, 2) if total_entries > 0 else 0.0
+
+    monthly_overview = _query_monthly_overview_series(
+        db,
+        academic_year_id=academic_year_id,
+        semester=semester,
+        division=division,
+        subject_id=subject_id,
+        professor_id=professor_id,
+    )
 
     return MonthlyReportResponse(
         academic_year_id=academic_year_id,
@@ -713,19 +951,528 @@ def get_monthly_attendance_report(
         semester=semester,
         division=division.strip().upper() if division else None,
         subject_id=subject_id,
+        total_students=total_students,
         total_working_lectures=len(reports.lecture_wise),
         open_lectures_count=open_lectures_count,
         total_attendance_entries=total_entries,
         present_count=present_count,
         absent_count=absent_count,
         average_attendance_percentage=avg_pct,
-        students_below_75_count=shortage_cnt,
+        students_below_75_count=len(shortage_students),
         student_rows=student_rows,
+        shortage_students=shortage_students,
         daily_trend=reports.date_wise,
         subject_comparison=reports.subject_wise,
         distribution=distribution,
+        monthly_overview=monthly_overview,
         available_months=get_available_months(db, academic_year_id=academic_year_id, professor_id=professor_id),
     )
+
+
+def get_subject_detailed_report(
+    db: Session,
+    subject_id: Optional[int] = None,
+    academic_year_id: Optional[int] = None,
+    semester: Optional[int] = None,
+    division: Optional[str] = None,
+    year: Optional[int] = None,
+    month: Optional[int] = None,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    professor_id: Optional[int] = None,
+) -> SubjectDetailedReportResponse:
+    """Generate student-wise attendance breakdown and trends for one selected subject."""
+    if subject_id is None:
+        sub_q = db.query(Subject).filter(Subject.is_active == 1)
+        if professor_id is not None:
+            sub_q = sub_q.join(SubjectOffering, SubjectOffering.subject_id == Subject.subject_id).filter(
+                SubjectOffering.professor_id == professor_id,
+                SubjectOffering.is_active == 1,
+            )
+        if semester is not None:
+            sub_q = sub_q.filter(Subject.semester == semester)
+        subject = sub_q.order_by(Subject.semester.asc(), Subject.subject_code.asc()).first()
+        if not subject:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No matching active subjects found.",
+            )
+    else:
+        subject = db.get(Subject, subject_id)
+        if not subject:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subject not found.")
+
+    if professor_id is not None:
+        assigned = (
+            db.query(SubjectOffering.offering_id)
+            .filter(
+                SubjectOffering.subject_id == subject.subject_id,
+                SubjectOffering.professor_id == professor_id,
+                SubjectOffering.is_active == 1,
+            )
+            .first()
+        )
+        if not assigned:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not assigned to this subject.",
+            )
+
+    period_start = date_from
+    period_end = date_to
+    month_label: Optional[str] = None
+    if year is not None and month is not None and period_start is None and period_end is None:
+        period_start = date(year, month, 1)
+        period_end = date(year, month, monthrange(year, month)[1])
+        month_label = period_start.strftime("%B %Y")
+    elif year is not None and period_start is None and period_end is None:
+        period_start = date(year, 1, 1)
+        period_end = date(year, 12, 31)
+        month_label = str(year)
+
+    ay_obj = db.get(AcademicYear, academic_year_id) if academic_year_id is not None else None
+
+    fac_q = (
+        db.query(Professor.full_name)
+        .join(SubjectOffering, SubjectOffering.professor_id == Professor.professor_id)
+        .join(ClassSection, ClassSection.section_id == SubjectOffering.section_id)
+        .filter(
+            SubjectOffering.subject_id == subject.subject_id,
+            SubjectOffering.is_active == 1,
+        )
+    )
+    if academic_year_id is not None:
+        fac_q = fac_q.filter(ClassSection.academic_year_id == academic_year_id)
+    if semester is not None:
+        fac_q = fac_q.filter(ClassSection.semester == semester)
+    if division:
+        fac_q = fac_q.filter(ClassSection.division == division.strip().upper())
+    if professor_id is not None:
+        fac_q = fac_q.filter(SubjectOffering.professor_id == professor_id)
+    faculty_names = sorted({r[0] for r in fac_q.all()})
+
+    clauses = [
+        "l.status = 'CLOSED'",
+        "so.subject_id = :subject_id",
+        "(st.is_active = 1 OR a.attendance_id IS NOT NULL)",
+    ]
+    params: dict[str, Any] = {"subject_id": subject.subject_id}
+    if academic_year_id is not None:
+        clauses.append("cs.academic_year_id = :academic_year_id")
+        params["academic_year_id"] = academic_year_id
+    if semester is not None:
+        clauses.append("cs.semester = :semester")
+        params["semester"] = semester
+    if division:
+        clauses.append("cs.division = :division")
+        params["division"] = division.strip().upper()
+    if professor_id is not None:
+        clauses.append("so.professor_id = :professor_id")
+        params["professor_id"] = professor_id
+    if period_start is not None:
+        clauses.append("l.lecture_date >= :period_start")
+        params["period_start"] = period_start
+    if period_end is not None:
+        clauses.append("l.lecture_date <= :period_end")
+        params["period_end"] = period_end
+
+    where_sql = " AND ".join(clauses)
+
+    stu_rows = db.execute(
+        text(
+            f"""
+            SELECT
+              st.student_id,
+              st.enrollment_no,
+              st.full_name AS student_name,
+              cs.semester,
+              cs.division,
+              COUNT(DISTINCT l.lecture_id) AS total_lectures,
+              COUNT(DISTINCT CASE WHEN a.status = 'PRESENT' THEN l.lecture_id END) AS present_lectures,
+              COUNT(DISTINCT CASE WHEN a.status <> 'PRESENT' OR a.attendance_id IS NULL THEN l.lecture_id END) AS absent_lectures,
+              ROUND(
+                CASE
+                  WHEN COUNT(DISTINCT l.lecture_id) = 0 THEN 0.00
+                  ELSE (COUNT(DISTINCT CASE WHEN a.status = 'PRESENT' THEN l.lecture_id END) * 100.0) / COUNT(DISTINCT l.lecture_id)
+                END,
+                2
+              ) AS attendance_percentage
+            {_FACT_FROM_SQL}
+            WHERE {where_sql}
+            GROUP BY st.student_id, st.enrollment_no, st.full_name, cs.semester, cs.division
+            ORDER BY cs.semester ASC, cs.division ASC, st.enrollment_no ASC
+            """
+        ),
+        params,
+    ).mappings().all()
+
+    student_rows: list[SubjectStudentReportRow] = []
+    seen_keys: set[tuple[int, int, str]] = set()
+    for row in stu_rows:
+        tot = int(row["total_lectures"] or 0)
+        pres = int(row["present_lectures"] or 0)
+        ab = max(0, tot - pres)
+        pct = round(float(row["attendance_percentage"] or 0), 2)
+        seen_keys.add((int(row["student_id"]), int(row["semester"]), row["division"]))
+        student_rows.append(
+            SubjectStudentReportRow(
+                student_id=int(row["student_id"]),
+                enrollment_no=row["enrollment_no"],
+                student_name=row["student_name"],
+                semester=int(row["semester"]),
+                division=row["division"],
+                total_lectures=tot,
+                present_lectures=pres,
+                absent_lectures=ab,
+                attendance_percentage=pct,
+                status=_classify_report_status(pct, tot),
+                has_no_records=tot == 0,
+            )
+        )
+
+    # Also include active enrolled students for this subject scope who have zero closed lectures
+    enrolled_scope = _query_enrolled_students_for_scope(
+        db,
+        academic_year_id=academic_year_id,
+        semester=semester,
+        division=division,
+        subject_id=subject.subject_id,
+        professor_id=professor_id,
+        period_start=period_start,
+        period_end=period_end,
+    )
+    for stu in enrolled_scope:
+        key = (stu["student_id"], stu["semester"], stu["division"])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        student_rows.append(
+            SubjectStudentReportRow(
+                student_id=stu["student_id"],
+                enrollment_no=stu["enrollment_no"],
+                student_name=stu["student_name"],
+                semester=stu["semester"],
+                division=stu["division"],
+                total_lectures=0,
+                present_lectures=0,
+                absent_lectures=0,
+                attendance_percentage=0.0,
+                status="No Records",
+                has_no_records=True,
+            )
+        )
+
+    student_rows.sort(key=lambda r: (r.semester, r.division, r.enrollment_no))
+
+    trend_rows = db.execute(
+        text(
+            f"""
+            SELECT
+              l.lecture_date,
+              COUNT(DISTINCT l.lecture_id) AS total_lectures,
+              COUNT(DISTINCT CASE WHEN a.status = 'PRESENT' THEN CONCAT(l.lecture_id, ':', st.student_id) END) AS present_count,
+              COUNT(DISTINCT CASE WHEN a.status <> 'PRESENT' OR a.attendance_id IS NULL THEN CONCAT(l.lecture_id, ':', st.student_id) END) AS absent_count,
+              ROUND(
+                CASE
+                  WHEN COUNT(DISTINCT CONCAT(l.lecture_id, ':', st.student_id)) = 0 THEN 0.00
+                  ELSE (COUNT(DISTINCT CASE WHEN a.status = 'PRESENT' THEN CONCAT(l.lecture_id, ':', st.student_id) END) * 100.0)
+                       / COUNT(DISTINCT CONCAT(l.lecture_id, ':', st.student_id))
+                END,
+                2
+              ) AS attendance_percentage
+            {_FACT_FROM_SQL}
+            WHERE {where_sql}
+            GROUP BY l.lecture_date
+            ORDER BY l.lecture_date ASC
+            """
+        ),
+        params,
+    ).mappings().all()
+
+    daily_trend = [
+        AttendanceTrendPoint(
+            lecture_date=r["lecture_date"],
+            total_lectures=int(r["total_lectures"] or 0),
+            present_count=int(r["present_count"] or 0),
+            absent_count=int(r["absent_count"] or 0),
+            attendance_percentage=round(float(r["attendance_percentage"] or 0), 2),
+        )
+        for r in trend_rows
+    ]
+
+    total_lectures = sum(d.total_lectures for d in daily_trend)
+    present_count = sum(d.present_count for d in daily_trend)
+    absent_count = sum(d.absent_count for d in daily_trend)
+    total_marks = present_count + absent_count
+    avg_pct = round((present_count * 100.0) / total_marks, 2) if total_marks > 0 else 0.0
+
+    shortage_students = sorted(
+        [
+            r
+            for r in student_rows
+            if not r.has_no_records and r.attendance_percentage < LOW_ATTENDANCE_THRESHOLD
+        ],
+        key=lambda r: (r.attendance_percentage, r.enrollment_no),
+    )
+
+    return SubjectDetailedReportResponse(
+        subject_id=subject.subject_id,
+        subject_code=subject.subject_code,
+        subject_name=subject.subject_name,
+        semester=subject.semester,
+        academic_year_id=academic_year_id,
+        year_label=ay_obj.year_label if ay_obj else None,
+        division=division.strip().upper() if division else None,
+        year=year,
+        month=month,
+        month_label=month_label,
+        faculty_names=faculty_names,
+        total_lectures=total_lectures,
+        total_students=len(student_rows),
+        present_count=present_count,
+        absent_count=absent_count,
+        average_attendance_percentage=avg_pct,
+        students_below_75_count=len(shortage_students),
+        student_rows=student_rows,
+        shortage_students=shortage_students,
+        daily_trend=daily_trend,
+        distribution=_build_distribution_buckets(student_rows),
+    )
+
+
+def get_attendance_history_report(
+    db: Session,
+    student_id: Optional[int] = None,
+    academic_year_id: Optional[int] = None,
+    semester: Optional[int] = None,
+    division: Optional[str] = None,
+    subject_id: Optional[int] = None,
+    year: Optional[int] = None,
+    month: Optional[int] = None,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    attendance_status: Optional[str] = None,
+    search: Optional[str] = None,
+    professor_id: Optional[int] = None,
+    page: int = 1,
+    page_size: int = 25,
+) -> AttendanceHistoryReportResponse:
+    """Return paginated session-by-session attendance history for closed lectures matching filters."""
+    clauses = ["l.status = 'CLOSED'", "(st.is_active = 1 OR a.attendance_id IS NOT NULL)"]
+    params: dict[str, Any] = {}
+
+    if student_id is not None:
+        clauses.append("st.student_id = :student_id")
+        params["student_id"] = student_id
+    if academic_year_id is not None:
+        clauses.append("cs.academic_year_id = :academic_year_id")
+        params["academic_year_id"] = academic_year_id
+    if semester is not None:
+        clauses.append("cs.semester = :semester")
+        params["semester"] = semester
+    if division:
+        clauses.append("cs.division = :division")
+        params["division"] = division.strip().upper()
+    if subject_id is not None:
+        clauses.append("so.subject_id = :subject_id")
+        params["subject_id"] = subject_id
+    if professor_id is not None:
+        clauses.append("so.professor_id = :professor_id")
+        params["professor_id"] = professor_id
+    if year is not None:
+        clauses.append("YEAR(l.lecture_date) = :yr")
+        params["yr"] = year
+    if month is not None:
+        clauses.append("MONTH(l.lecture_date) = :mo")
+        params["mo"] = month
+    if date_from is not None:
+        clauses.append("l.lecture_date >= :date_from")
+        params["date_from"] = date_from
+    if date_to is not None:
+        clauses.append("l.lecture_date <= :date_to")
+        params["date_to"] = date_to
+    if attendance_status in {"PRESENT", "ABSENT"}:
+        if attendance_status == "PRESENT":
+            clauses.append("a.status = 'PRESENT'")
+        else:
+            clauses.append("(a.status = 'ABSENT' OR a.attendance_id IS NULL)")
+    if search and search.strip():
+        clauses.append(
+            "(st.enrollment_no LIKE :term OR st.full_name LIKE :term OR sub.subject_code LIKE :term OR sub.subject_name LIKE :term OR l.topic LIKE :term)"
+        )
+        params["term"] = f"%{search.strip()}%"
+
+    where_sql = " AND ".join(clauses)
+    base_from = f"{_FACT_FROM_SQL}\nJOIN professors p ON p.professor_id = so.professor_id"
+
+    agg = db.execute(
+        text(
+            f"""
+            SELECT
+              COUNT(*) AS total_rows,
+              SUM(CASE WHEN a.status = 'PRESENT' THEN 1 ELSE 0 END) AS present_cnt,
+              SUM(CASE WHEN a.status <> 'PRESENT' OR a.attendance_id IS NULL THEN 1 ELSE 0 END) AS absent_cnt
+            {base_from}
+            WHERE {where_sql}
+            """
+        ),
+        params,
+    ).mappings().first()
+
+    total = int(agg["total_rows"] or 0) if agg else 0
+    present_cnt = int(agg["present_cnt"] or 0) if agg else 0
+    absent_cnt = int(agg["absent_cnt"] or 0) if agg else 0
+
+    limit = max(1, min(page_size, 500))
+    offset = max(0, (page - 1) * limit)
+    rows = db.execute(
+        text(
+            f"""
+            SELECT
+              l.lecture_id,
+              l.lecture_date,
+              l.lecture_number,
+              sub.subject_id,
+              sub.subject_code,
+              sub.subject_name,
+              l.topic,
+              p.full_name AS professor_name,
+              cs.academic_year_id,
+              ay.year_label,
+              cs.semester,
+              cs.division,
+              st.student_id,
+              st.enrollment_no,
+              st.full_name AS student_name,
+              COALESCE(a.status, 'ABSENT') AS eff_status,
+              a.remarks
+            {base_from}
+            WHERE {where_sql}
+            ORDER BY l.lecture_date DESC, l.lecture_id DESC, st.enrollment_no ASC
+            LIMIT :limit_rows OFFSET :offset_rows
+            """
+        ),
+        {**params, "limit_rows": limit, "offset_rows": offset},
+    ).mappings().all()
+
+    items = [
+        AttendanceHistoryReportItem(
+            lecture_id=int(r["lecture_id"]),
+            lecture_date=r["lecture_date"],
+            lecture_number=int(r["lecture_number"]),
+            subject_id=int(r["subject_id"]),
+            subject_code=r["subject_code"],
+            subject_name=r["subject_name"],
+            topic=r["topic"],
+            professor_name=r["professor_name"],
+            academic_year_id=int(r["academic_year_id"]),
+            year_label=r["year_label"],
+            semester=int(r["semester"]),
+            division=r["division"],
+            student_id=int(r["student_id"]),
+            enrollment_no=r["enrollment_no"],
+            student_name=r["student_name"],
+            status=r["eff_status"],
+            remarks=r["remarks"],
+        )
+        for r in rows
+    ]
+
+    return AttendanceHistoryReportResponse(
+        total=total,
+        page=page,
+        page_size=limit,
+        present_count=present_cnt,
+        absent_count=absent_cnt,
+        items=items,
+    )
+
+
+def export_subject_report_csv(report: SubjectDetailedReportResponse) -> str:
+    """Serialize Subject-wise Student Report rows to CSV."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["Department", DEPARTMENT_NAME])
+    writer.writerow(["Subject Report", f"{report.subject_code} - {report.subject_name}"])
+    writer.writerow(
+        [
+            f"Semester={report.semester}",
+            f"Division={report.division or 'All'}",
+            f"Academic Year={report.year_label or 'All Years'}",
+            f"Period={report.month_label or 'All Dates'}",
+        ]
+    )
+    writer.writerow(
+        [
+            f"Total Students={report.total_students}",
+            f"Total Lectures={report.total_lectures}",
+            f"Present={report.present_count}",
+            f"Absent={report.absent_count}",
+            f"Average %={report.average_attendance_percentage:.2f}%",
+            f"Students Below 75%={report.students_below_75_count}",
+        ]
+    )
+    writer.writerow([])
+    writer.writerow(
+        ["Enrollment No", "Student Name", "Semester", "Division", "Total Lectures", "Present", "Absent", "Attendance %", "Status"]
+    )
+    for row in report.student_rows:
+        writer.writerow(
+            [
+                row.enrollment_no,
+                row.student_name,
+                row.semester,
+                row.division,
+                row.total_lectures,
+                row.present_lectures,
+                row.absent_lectures,
+                f"{row.attendance_percentage:.2f}%",
+                row.status,
+            ]
+        )
+    return buf.getvalue()
+
+
+def export_attendance_history_csv(items: list[AttendanceHistoryReportItem]) -> str:
+    """Serialize daily attendance history ledger items to CSV."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "Date",
+            "Lecture No",
+            "Subject Code",
+            "Subject Name",
+            "Topic",
+            "Faculty",
+            "Academic Year",
+            "Semester",
+            "Division",
+            "Enrollment No",
+            "Student Name",
+            "Status",
+            "Remarks",
+        ]
+    )
+    for item in items:
+        writer.writerow(
+            [
+                item.lecture_date.isoformat(),
+                item.lecture_number,
+                item.subject_code,
+                item.subject_name,
+                item.topic,
+                item.professor_name,
+                item.year_label,
+                item.semester,
+                item.division,
+                item.enrollment_no,
+                item.student_name,
+                item.status,
+                item.remarks or "",
+            ]
+        )
+    return buf.getvalue()
 
 
 def export_monthly_report_csv(report: MonthlyReportResponse) -> str:
@@ -735,6 +1482,7 @@ def export_monthly_report_csv(report: MonthlyReportResponse) -> str:
     writer.writerow(["Monthly Attendance Report", report.month_label])
     writer.writerow(
         [
+            f"Total Students={report.total_students}",
             f"Working Lectures={report.total_working_lectures}",
             f"Total Entries={report.total_attendance_entries}",
             f"Present={report.present_count}",
@@ -859,6 +1607,7 @@ def get_filter_context(
                 student_id=st.student_id,
                 enrollment_no=st.enrollment_no,
                 full_name=st.full_name,
+                academic_year_id=sec.academic_year_id if sec else None,
                 semester=sec.semester if sec else None,
                 division=sec.division if sec else None,
                 year_label=sec.academic_year.year_label if sec and sec.academic_year else None,

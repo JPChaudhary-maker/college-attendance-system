@@ -3,6 +3,7 @@ import { useTheme } from '../../context/ThemeContext';
 import {
   formatPercent,
   getAttendanceVariant,
+  getReportStatusInfo,
   getStandingInfo,
 } from '../../utils/formatters';
 import { CheckCircleIcon, CloseIcon, MoonIcon, SunIcon } from './Icons';
@@ -87,6 +88,54 @@ export function AttendanceRateText({ percentage }) {
   const formatted = formatPercent(percentage);
   const variant = getAttendanceVariant(percentage);
   return <span className={`mono-cell rate-${variant}`}>{formatted}</span>;
+}
+
+export function ReportStatusBadge({ percentage, totalLectures = 1 }) {
+  const { label, variant } = getReportStatusInfo(percentage, totalLectures);
+  return <StatusBadge label={label} variant={variant} pill dot />;
+}
+
+export function AttendanceProgressCell({ percentage, totalLectures = 1 }) {
+  const num = Math.max(0, Math.min(100, Number(percentage) || 0));
+  const { variant } = getReportStatusInfo(num, totalLectures);
+  return (
+    <div className="attendance-bar-wrap">
+      <AttendanceRateText percentage={num} />
+      <div className="attendance-bar-track" aria-hidden="true">
+        <div
+          className={`attendance-bar-fill fill-${variant}`}
+          style={{ width: `${num}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+export function AcademicPrintHeader({
+  reportTitle,
+  departmentName = 'Computer Science & Engineering',
+  metaRows = [],
+}) {
+  const generatedOn = new Date().toLocaleString();
+  return (
+    <section className="print-only print-report-header">
+      <div className="print-report-org">INSTITUTE OF ENGINEERING &amp; TECHNOLOGY</div>
+      <div className="print-report-dept">Department of {departmentName}</div>
+      <h2 className="print-report-title">{reportTitle}</h2>
+      <div className="print-report-meta-grid">
+        {metaRows.map((item) => (
+          <div key={item.label} className="print-report-meta-item">
+            <span className="print-report-meta-label">{item.label}:</span>{' '}
+            <span className="print-report-meta-value">{item.value}</span>
+          </div>
+        ))}
+        <div className="print-report-meta-item">
+          <span className="print-report-meta-label">Generated On:</span>{' '}
+          <span className="print-report-meta-value">{generatedOn}</span>
+        </div>
+      </div>
+    </section>
+  );
 }
 
 export function MonoText({ children, fallback = '—' }) {

@@ -90,3 +90,36 @@ export function getStandingInfo(percentage) {
   if (variant === 'danger') return { label: 'Defaulter <75%', variant };
   return { label: 'Unknown', variant: 'neutral' };
 }
+
+/**
+ * Academic Report status classification:
+ * - totalLectures === 0: No Records (neutral)
+ * - >= 90%: Excellent (success)
+ * - 75% to 89.99%: Good (info)
+ * - < 75%: Shortage (danger)
+ */
+export function getReportStatusInfo(percentage, totalLectures = 1) {
+  if (Number(totalLectures) <= 0) {
+    return { label: 'No Records', variant: 'neutral' };
+  }
+  const num = Number(percentage);
+  if (!Number.isFinite(num)) return { label: 'No Records', variant: 'neutral' };
+  if (num >= 90) return { label: 'Excellent', variant: 'success' };
+  if (num >= 75) return { label: 'Good', variant: 'info' };
+  return { label: 'Shortage', variant: 'danger' };
+}
+
+/**
+ * Triggers a browser download from an API blob response cleanly.
+ */
+export function triggerBlobDownload(data, filename, mimeType) {
+  const blob = new Blob([data], { type: mimeType });
+  const url = window.URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.URL.revokeObjectURL(url);
+}

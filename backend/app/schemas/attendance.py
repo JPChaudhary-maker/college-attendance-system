@@ -384,6 +384,7 @@ class MonthlyStudentReportRow(BaseModel):
     absent_lectures: int
     attendance_percentage: float
     status: str
+    has_no_records: bool = False
 
 
 class MonthlyDistributionBucket(BaseModel):
@@ -401,6 +402,7 @@ class MonthlyReportResponse(BaseModel):
     semester: Optional[int] = None
     division: Optional[str] = None
     subject_id: Optional[int] = None
+    total_students: int = 0
     total_working_lectures: int
     open_lectures_count: int = 0
     total_attendance_entries: int
@@ -409,10 +411,89 @@ class MonthlyReportResponse(BaseModel):
     average_attendance_percentage: float
     students_below_75_count: int
     student_rows: list[MonthlyStudentReportRow]
+    shortage_students: list[MonthlyStudentReportRow] = []
     daily_trend: list[AttendanceTrendPoint]
     subject_comparison: list[SubjectAttendanceReportRow]
     distribution: list[MonthlyDistributionBucket]
+    monthly_overview: list[MonthlyOverviewPoint] = []
     available_months: list[dict[str, Any]] = []
+
+
+class StudentMonthlyReportResponse(BaseModel):
+    student: StudentReportInfo
+    department_name: str
+    academic_year_id: Optional[int] = None
+    year_label: Optional[str] = None
+    total_months: int
+    overall_attendance_percentage: float
+    monthly_breakdown: list[StudentMonthlyBreakdownRow]
+
+
+class SubjectStudentReportRow(BaseModel):
+    student_id: int
+    enrollment_no: str
+    student_name: str
+    semester: int
+    division: str
+    total_lectures: int
+    present_lectures: int
+    absent_lectures: int
+    attendance_percentage: float
+    status: str
+    has_no_records: bool = False
+
+
+class SubjectDetailedReportResponse(BaseModel):
+    subject_id: int
+    subject_code: str
+    subject_name: str
+    semester: int
+    academic_year_id: Optional[int] = None
+    year_label: Optional[str] = None
+    division: Optional[str] = None
+    year: Optional[int] = None
+    month: Optional[int] = None
+    month_label: Optional[str] = None
+    faculty_names: list[str] = []
+    total_lectures: int
+    total_students: int
+    present_count: int
+    absent_count: int
+    average_attendance_percentage: float
+    students_below_75_count: int
+    student_rows: list[SubjectStudentReportRow]
+    shortage_students: list[SubjectStudentReportRow] = []
+    daily_trend: list[AttendanceTrendPoint]
+    distribution: list[MonthlyDistributionBucket]
+
+
+class AttendanceHistoryReportItem(BaseModel):
+    lecture_id: int
+    lecture_date: date
+    lecture_number: int
+    subject_id: int
+    subject_code: str
+    subject_name: str
+    topic: str
+    professor_name: str
+    academic_year_id: int
+    year_label: str
+    semester: int
+    division: str
+    student_id: int
+    enrollment_no: str
+    student_name: str
+    status: str
+    remarks: Optional[str] = None
+
+
+class AttendanceHistoryReportResponse(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    present_count: int
+    absent_count: int
+    items: list[AttendanceHistoryReportItem]
 
 
 class AttendanceStudentRecordOut(BaseModel):
@@ -471,6 +552,7 @@ class FilterOptionStudent(BaseModel):
     student_id: int
     enrollment_no: str
     full_name: str
+    academic_year_id: Optional[int] = None
     semester: Optional[int] = None
     division: Optional[str] = None
     year_label: Optional[str] = None

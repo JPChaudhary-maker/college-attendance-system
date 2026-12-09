@@ -12,22 +12,33 @@ import {
   YAxis,
 } from 'recharts';
 import DataTable from '../../components/common/DataTable';
-import { DownloadIcon, PrinterIcon, RefreshIcon } from '../../components/common/Icons';
 import {
+  DownloadIcon,
+  FileTextIcon,
+  PrinterIcon,
+  RefreshIcon,
+} from '../../components/common/Icons';
+import {
+  AcademicPrintHeader,
   AlertBanner,
-  AttendanceRateText,
+  AttendanceProgressCell,
   EmptyState,
   LoadingSpinner,
   MonoText,
   PageHeader,
-  StandingBadge,
+  ReportStatusBadge,
   StatCard,
   StatusBadge,
 } from '../../components/common/UIPrimitives';
 import { useChartTheme } from '../../context/ThemeContext';
 import { getApiErrorMessage } from '../../services/api';
 import { reportsApi } from '../../services/attendanceApi';
-import { formatPercent, formatShortDate } from '../../utils/formatters';
+import {
+  formatPercent,
+  formatShortDate,
+  getReportStatusInfo,
+  triggerBlobDownload,
+} from '../../utils/formatters';
 
 const MONTH_NAMES = [
   { value: 1, label: 'January' },
@@ -44,22 +55,32 @@ const MONTH_NAMES = [
   { value: 12, label: 'December' },
 ];
 
+const HISTORY_PAGE_SIZE = 10;
+
 export default function StudentReportsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const initialStudentId = searchParams.get('studentId') || '';
   const chartTheme = useChartTheme();
 
   const [ctx, setCtx] = useState(null);
-  const [studentSearch, setStudentSearch] = useState('');
+  const [nameSearch, setNameSearch] = useState('');
+  const [enrollmentSearch, setEnrollmentSearch] = useState('');
+  const [semesterFilter, setSemesterFilter] = useState('');
+  const [divisionFilter, setDivisionFilter] = useState('');
   const [selectedStudentId, setSelectedStudentId] = useState(initialStudentId);
   const [academicYearId, setAcademicYearId] = useState('');
   const [selectedYear, setSelectedYear] = useState('');
   const [selectedMonth, setSelectedMonth] = useState('');
 
+  const [historyStatusFilter, setHistoryStatusFilter] = useState('');
+  const [historySubjectFilter, setHistorySubjectFilter] = useState('');
+  const [historyPage, setHistoryPage] = useState(1);
+
   const [report, setReport] = useState(null);
   const [loadingCtx, setLoadingCtx] = useState(true);
   const [loadingReport, setLoadingReport] = useState(false);
-  const [exporting, setExporting] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -86,19 +107,57 @@ export default function StudentReportsPage() {
     };
   }, [initialStudentId]);
 
+  const semesterOptions = useMemo(() => {
+    const secs = ctx?.sections || [];
+    const filtered = academicYearId
+      ? secs.filter((s) => String(s.academic_year_id) === String(academicYearId))
+      : secs;
+    return Array.from(new Set(filtered.map((s) => s.semester))).sort((a, b) => a - b);
+  }, [ctx, academicYearId]);
+
+  const divisionOptions = useMemo(() => {
+    const secs = ctx?.sections || [];
+    const filtered = secs.filter((s) => {
+      if (academicYearId && String(s.academic_year_id) !== String(academicYearId)) return false;
+      if (semesterFilter && String(s.semester) !== String(semesterFilter)) return false;
+      return true;
+    });
+    return Array.from(new Set(filtered.map((s) => s.division))).sort();
+  }, [ctx, academicYearId, semesterFilter]);
+
   const filteredStudents = useMemo(() => {
     const list = ctx?.students || [];
-    const term = studentSearch.trim().toLowerCase();
-    if (!term) return list;
-    return list.filter(
-      (s) =>
-        s.enrollment_no.toLowerCase().includes(term) ||
-        s.full_name.toLowerCase().includes(term)
-    );
-  }, [ctx, studentSearch]);
+    const nameTerm = nameSearch.trim().toLowerCase();
+    const enrTerm = enrollmentSearch.trim().toLowerCase();
+    return list.filter((s) => {
+      if (academicYearId && String(s.academic_year_id || '') !== String(academicYearId)) {
+        return false;
+      }
+      if (semesterFilter && String(s.semester || '') !== String(semesterFilter)) return false;
+      if (divisionFilter && String(s.division || '').toUpperCase() !== divisionFilter.toUpperCase()) {
+        return false;
+      }
+      if (nameTerm && !s.full_name.toLowerCase().includes(nameTerm)) return false;
+      if (enrTerm && !s.enrollment_no.toLowerCase().includes(enrTerm)) return false;
+      return true;
+    });
+  }, [ctx, academicYearId, semesterFilter, divisionFilter, nameSearch, enrollmentSearch]);
 
   useEffect(() => {
-    if (!studentSearch.trim() || filteredStudents.length === 0) return;
+    if (loadingCtx) return;
+    const hasFilter =
+      Boolean(nameSearch.trim()) ||
+      Boolean(enrollmentSearch.trim()) ||
+      Boolean(semesterFilter) ||
+      Boolean(divisionFilter) ||
+      Boolean(academicYearId);
+    if (!hasFilter) return;
+
+    if (filteredStudents.length === 0) {
+      if (selectedStudentId) setSelectedStudentId('');
+      return;
+    }
+
     const stillVisible = filteredStudents.some(
       (s) => String(s.student_id) === String(selectedStudentId)
     );
@@ -107,14 +166,31 @@ export default function StudentReportsPage() {
       setSelectedStudentId(nextId);
       setSearchParams({ studentId: nextId });
     }
-  }, [studentSearch, filteredStudents, selectedStudentId, setSearchParams]);
+  }, [
+    loadingCtx,
+    nameSearch,
+    enrollmentSearch,
+    semesterFilter,
+    divisionFilter,
+    academicYearId,
+    filteredStudents,
+    selectedStudentId,
+    setSearchParams,
+  ]);
 
   const yearOptions = useMemo(() => {
     const yrs = new Set((ctx?.available_months || []).map((m) => m.year));
-    const currentYear = new Date().getFullYear();
-    yrs.add(currentYear);
+    yrs.add(new Date().getFullYear());
     return Array.from(yrs).sort((a, b) => b - a);
   }, [ctx]);
+
+  const buildReportParams = useCallback(() => {
+    const params = {};
+    if (academicYearId) params.academic_year_id = Number(academicYearId);
+    if (selectedYear) params.year = Number(selectedYear);
+    if (selectedMonth) params.month = Number(selectedMonth);
+    return params;
+  }, [academicYearId, selectedYear, selectedMonth]);
 
   const loadReport = useCallback(async () => {
     if (!selectedStudentId) {
@@ -124,19 +200,19 @@ export default function StudentReportsPage() {
     setLoadingReport(true);
     setError('');
     try {
-      const params = {};
-      if (academicYearId) params.academic_year_id = Number(academicYearId);
-      if (selectedYear) params.year = Number(selectedYear);
-      if (selectedMonth) params.month = Number(selectedMonth);
-      const res = await reportsApi.getStudentIndividualReport(Number(selectedStudentId), params);
+      const res = await reportsApi.getStudentIndividualReport(
+        Number(selectedStudentId),
+        buildReportParams()
+      );
       setReport(res.data);
+      setHistoryPage(1);
     } catch (err) {
       setError(getApiErrorMessage(err, 'Failed to load individual student attendance report.'));
       setReport(null);
     } finally {
       setLoadingReport(false);
     }
-  }, [selectedStudentId, academicYearId, selectedYear, selectedMonth]);
+  }, [selectedStudentId, buildReportParams]);
 
   useEffect(() => {
     loadReport();
@@ -153,32 +229,79 @@ export default function StudentReportsPage() {
 
   const handleExportCsv = async () => {
     if (!selectedStudentId) return;
-    setExporting(true);
+    setExportingCsv(true);
     setError('');
     try {
-      const params = {};
-      if (academicYearId) params.academic_year_id = Number(academicYearId);
-      if (selectedYear) params.year = Number(selectedYear);
-      if (selectedMonth) params.month = Number(selectedMonth);
-      const res = await reportsApi.exportStudentIndividualCsv(Number(selectedStudentId), params);
-      const blob = new Blob([res.data], { type: 'text/csv' });
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.setAttribute(
-        'download',
-        `student_attendance_${report?.student?.enrollment_no || selectedStudentId}.csv`
+      const res = await reportsApi.exportUnifiedCsv({
+        report_type: 'student',
+        student_id: Number(selectedStudentId),
+        ...buildReportParams(),
+      });
+      triggerBlobDownload(
+        res.data,
+        `student_attendance_${report?.student?.enrollment_no || selectedStudentId}.csv`,
+        'text/csv'
       );
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.URL.revokeObjectURL(url);
     } catch (err) {
       setError(getApiErrorMessage(err, 'Failed to export student report CSV.'));
     } finally {
-      setExporting(false);
+      setExportingCsv(false);
     }
   };
+
+  const handleExportPdf = async () => {
+    if (!selectedStudentId) return;
+    setExportingPdf(true);
+    setError('');
+    try {
+      const res = await reportsApi.exportPdf({
+        report_type: 'student',
+        student_id: Number(selectedStudentId),
+        ...buildReportParams(),
+      });
+      triggerBlobDownload(
+        res.data,
+        `student_attendance_${report?.student?.enrollment_no || selectedStudentId}.pdf`,
+        'application/pdf'
+      );
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Failed to generate student attendance PDF.'));
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  const handleResetFilters = () => {
+    setNameSearch('');
+    setEnrollmentSearch('');
+    setSemesterFilter('');
+    setDivisionFilter('');
+    setAcademicYearId('');
+    setSelectedYear('');
+    setSelectedMonth('');
+    setHistoryStatusFilter('');
+    setHistorySubjectFilter('');
+    if (ctx?.students?.length > 0) {
+      const firstId = String(ctx.students[0].student_id);
+      setSelectedStudentId(firstId);
+      setSearchParams({ studentId: firstId });
+    }
+  };
+
+  const filteredHistory = useMemo(() => {
+    const rows = report?.history || [];
+    return rows.filter((item) => {
+      if (historyStatusFilter && item.status !== historyStatusFilter) return false;
+      if (historySubjectFilter && item.subject_code !== historySubjectFilter) return false;
+      return true;
+    });
+  }, [report, historyStatusFilter, historySubjectFilter]);
+
+  const totalHistoryPages = Math.max(1, Math.ceil(filteredHistory.length / HISTORY_PAGE_SIZE));
+  const pagedHistory = useMemo(() => {
+    const start = (historyPage - 1) * HISTORY_PAGE_SIZE;
+    return filteredHistory.slice(start, start + HISTORY_PAGE_SIZE);
+  }, [filteredHistory, historyPage]);
 
   const tooltipStyle = {
     backgroundColor: chartTheme.tooltipBg,
@@ -191,62 +314,94 @@ export default function StudentReportsPage() {
   const subjectCols = [
     {
       key: 'subject_code',
-      label: 'Code',
+      label: 'Subject Code',
+      sortable: true,
       render: (r) => <span className="code-tag">{r.subject_code}</span>,
     },
-    { key: 'subject_name', label: 'Subject' },
+    { key: 'subject_name', label: 'Subject Name', sortable: true },
     {
       key: 'total_lectures',
       label: 'Total Lectures',
+      sortable: true,
       render: (r) => <MonoText>{r.total_lectures}</MonoText>,
     },
     {
       key: 'present_count',
       label: 'Present',
+      sortable: true,
       render: (r) => <MonoText>{r.present_count}</MonoText>,
     },
     {
       key: 'absent_count',
       label: 'Absent',
+      sortable: true,
       render: (r) => <MonoText>{r.absent_count}</MonoText>,
     },
     {
       key: 'attendance_percentage',
-      label: 'Attendance %',
+      label: 'Attendance Percentage',
+      sortable: true,
       render: (r) => (
-        <div className="table-actions">
-          <AttendanceRateText percentage={r.attendance_percentage} />
-          <StandingBadge percentage={r.attendance_percentage} />
-        </div>
+        <AttendanceProgressCell
+          percentage={r.attendance_percentage}
+          totalLectures={r.total_lectures}
+        />
+      ),
+    },
+    {
+      key: 'status',
+      label: 'Attendance Status',
+      sortable: true,
+      sortValue: (r) =>
+        getReportStatusInfo(r.attendance_percentage, r.total_lectures).label,
+      render: (r) => (
+        <ReportStatusBadge
+          percentage={r.attendance_percentage}
+          totalLectures={r.total_lectures}
+        />
       ),
     },
   ];
 
   const monthlyCols = [
-    { key: 'month_label', label: 'Month' },
+    { key: 'month_label', label: 'Month', sortable: true, sortValue: (r) => r.month_key },
     {
       key: 'total_lectures',
       label: 'Total Lectures',
+      sortable: true,
       render: (r) => <MonoText>{r.total_lectures}</MonoText>,
     },
     {
       key: 'present_count',
       label: 'Present',
+      sortable: true,
       render: (r) => <MonoText>{r.present_count}</MonoText>,
     },
     {
       key: 'absent_count',
       label: 'Absent',
+      sortable: true,
       render: (r) => <MonoText>{r.absent_count}</MonoText>,
     },
     {
       key: 'attendance_percentage',
-      label: 'Attendance %',
+      label: 'Attendance Percentage',
+      sortable: true,
       render: (r) => (
-        <div className="table-actions">
-          <AttendanceRateText percentage={r.attendance_percentage} />
-          <StandingBadge percentage={r.attendance_percentage} />
-        </div>
+        <AttendanceProgressCell
+          percentage={r.attendance_percentage}
+          totalLectures={r.total_lectures}
+        />
+      ),
+    },
+    {
+      key: 'status',
+      label: 'Status',
+      render: (r) => (
+        <ReportStatusBadge
+          percentage={r.attendance_percentage}
+          totalLectures={r.total_lectures}
+        />
       ),
     },
   ];
@@ -255,27 +410,31 @@ export default function StudentReportsPage() {
     {
       key: 'lecture_date',
       label: 'Date',
+      sortable: true,
       render: (r) => <MonoText>{formatShortDate(r.lecture_date)}</MonoText>,
-    },
-    {
-      key: 'lecture_number',
-      label: 'Lec #',
-      render: (r) => <MonoText>#{r.lecture_number}</MonoText>,
     },
     {
       key: 'subject_code',
       label: 'Subject',
+      sortable: true,
       render: (r) => (
         <span>
           <span className="code-tag">{r.subject_code}</span> {r.subject_name}
         </span>
       ),
     },
+    {
+      key: 'lecture_number',
+      label: 'Lecture Number',
+      sortable: true,
+      render: (r) => <MonoText>Lecture #{r.lecture_number}</MonoText>,
+    },
     { key: 'topic', label: 'Topic' },
     { key: 'professor_name', label: 'Faculty' },
     {
       key: 'status',
-      label: 'Status',
+      label: 'Attendance Status',
+      sortable: true,
       render: (r) => (
         <StatusBadge
           label={r.status}
@@ -284,18 +443,17 @@ export default function StudentReportsPage() {
         />
       ),
     },
-    {
-      key: 'remarks',
-      label: 'Remarks',
-      render: (r) => <span style={{ fontSize: 12 }}>{r.remarks || '—'}</span>,
-    },
   ];
+
+  const selectedMonthLabel = selectedMonth
+    ? MONTH_NAMES.find((m) => String(m.value) === String(selectedMonth))?.label
+    : null;
 
   return (
     <div>
       <PageHeader
-        title="Student Individual Attendance Report"
-        subtitle="Inspect subject-wise breakdown, monthly trend, and session-level history for a student."
+        title="Student Reports"
+        subtitle="Individual attendance metrics, subject-wise performance, monthly trend, and daily lecture history."
         actions={
           <div className="table-actions no-print">
             <button
@@ -318,12 +476,21 @@ export default function StudentReportsPage() {
             </button>
             <button
               type="button"
-              className="btn btn-primary btn-with-icon"
+              className="btn btn-secondary btn-with-icon"
               onClick={handleExportCsv}
-              disabled={exporting || !report}
+              disabled={exportingCsv || !report}
             >
               <DownloadIcon size={15} />
-              <span>{exporting ? 'Exporting...' : 'Download CSV'}</span>
+              <span>{exportingCsv ? 'Exporting...' : 'Export CSV'}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-with-icon"
+              onClick={handleExportPdf}
+              disabled={exportingPdf || !report}
+            >
+              <FileTextIcon size={15} />
+              <span>{exportingPdf ? 'Generating PDF...' : 'Download PDF'}</span>
             </button>
           </div>
         }
@@ -332,20 +499,103 @@ export default function StudentReportsPage() {
       <AlertBanner type="error" message={error} onClose={() => setError('')} />
 
       <div className="filter-bar no-print">
-        <div className="form-group" style={{ minWidth: 180 }}>
-          <label className="form-label">Filter Student List</label>
+        <div className="form-group" style={{ minWidth: 165 }}>
+          <label className="form-label" htmlFor="sr-name-search">
+            Search by Name
+          </label>
           <input
+            id="sr-name-search"
             type="text"
             className="form-control"
-            placeholder="Name or CS2024..."
-            value={studentSearch}
-            onChange={(e) => setStudentSearch(e.target.value)}
+            placeholder="Student name..."
+            value={nameSearch}
+            onChange={(e) => setNameSearch(e.target.value)}
           />
         </div>
 
-        <div className="form-group" style={{ minWidth: 260 }}>
-          <label className="form-label">Select Student *</label>
+        <div className="form-group" style={{ minWidth: 165 }}>
+          <label className="form-label" htmlFor="sr-enr-search">
+            Search Enrollment No.
+          </label>
+          <input
+            id="sr-enr-search"
+            type="text"
+            className="form-control"
+            placeholder="e.g. CS2024001"
+            value={enrollmentSearch}
+            onChange={(e) => setEnrollmentSearch(e.target.value)}
+          />
+        </div>
+
+        <div className="form-group">
+          <label className="form-label" htmlFor="sr-ay-filter">
+            Academic Year
+          </label>
           <select
+            id="sr-ay-filter"
+            className="form-control"
+            value={academicYearId}
+            onChange={(e) => {
+              setAcademicYearId(e.target.value);
+              setDivisionFilter('');
+            }}
+          >
+            <option value="">All Academic Years</option>
+            {(ctx?.academic_years || []).map((y) => (
+              <option key={y.academic_year_id} value={y.academic_year_id}>
+                {y.year_label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="form-group">
+          <label className="form-label" htmlFor="sr-sem-filter">
+            Semester
+          </label>
+          <select
+            id="sr-sem-filter"
+            className="form-control"
+            value={semesterFilter}
+            onChange={(e) => {
+              setSemesterFilter(e.target.value);
+              setDivisionFilter('');
+            }}
+          >
+            <option value="">All Semesters</option>
+            {semesterOptions.map((sem) => (
+              <option key={sem} value={sem}>
+                Semester {sem}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="form-group">
+          <label className="form-label" htmlFor="sr-div-filter">
+            Division
+          </label>
+          <select
+            id="sr-div-filter"
+            className="form-control"
+            value={divisionFilter}
+            onChange={(e) => setDivisionFilter(e.target.value)}
+          >
+            <option value="">All Divisions</option>
+            {divisionOptions.map((div) => (
+              <option key={div} value={div}>
+                Division {div}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="form-group" style={{ minWidth: 250, flex: '1 1 250px' }}>
+          <label className="form-label" htmlFor="sr-student-select">
+            Select Student ({filteredStudents.length})
+          </label>
+          <select
+            id="sr-student-select"
             className="form-control"
             value={selectedStudentId}
             onChange={(e) => handleStudentChange(e.target.value)}
@@ -362,24 +612,11 @@ export default function StudentReportsPage() {
         </div>
 
         <div className="form-group">
-          <label className="form-label">Academic Year</label>
+          <label className="form-label" htmlFor="sr-month-filter">
+            Month Scope
+          </label>
           <select
-            className="form-control"
-            value={academicYearId}
-            onChange={(e) => setAcademicYearId(e.target.value)}
-          >
-            <option value="">All Academic Years</option>
-            {(ctx?.academic_years || []).map((y) => (
-              <option key={y.academic_year_id} value={y.academic_year_id}>
-                {y.year_label}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="form-group">
-          <label className="form-label">Month</label>
-          <select
+            id="sr-month-filter"
             className="form-control"
             value={selectedMonth}
             onChange={(e) => setSelectedMonth(e.target.value)}
@@ -394,8 +631,11 @@ export default function StudentReportsPage() {
         </div>
 
         <div className="form-group">
-          <label className="form-label">Calendar Year</label>
+          <label className="form-label" htmlFor="sr-year-filter">
+            Calendar Year
+          </label>
           <select
+            id="sr-year-filter"
             className="form-control"
             value={selectedYear}
             onChange={(e) => setSelectedYear(e.target.value)}
@@ -409,16 +649,7 @@ export default function StudentReportsPage() {
           </select>
         </div>
 
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={() => {
-            setAcademicYearId('');
-            setSelectedYear('');
-            setSelectedMonth('');
-            setStudentSearch('');
-          }}
-        >
+        <button type="button" className="btn btn-secondary" onClick={handleResetFilters}>
           Reset Filters
         </button>
       </div>
@@ -428,21 +659,45 @@ export default function StudentReportsPage() {
       ) : !report ? (
         <div className="card">
           <EmptyState
-            title="Select a student to view their attendance report"
-            description="Choose any enrolled student above to inspect subject-wise and monthly attendance metrics."
+            title="Select a student to generate their attendance report"
+            description={
+              filteredStudents.length === 0
+                ? 'No students matched your current search/semester/division filters.'
+                : 'Choose any enrolled student above to inspect subject-wise, monthly, and daily attendance records.'
+            }
           />
         </div>
       ) : (
         <>
+          <AcademicPrintHeader
+            reportTitle="Individual Student Attendance Report"
+            departmentName={report.department_name}
+            metaRows={[
+              { label: 'Student Name', value: report.student.full_name },
+              { label: 'Enrollment No.', value: report.student.enrollment_no },
+              {
+                label: 'Semester & Division',
+                value: report.student.semester
+                  ? `Semester ${report.student.semester} · Division ${report.student.division}`
+                  : 'Not Enrolled',
+              },
+              { label: 'Academic Year', value: report.year_label || 'All Academic Years' },
+              {
+                label: 'Selected Month',
+                value: selectedMonthLabel
+                  ? `${selectedMonthLabel}${selectedYear ? ` ${selectedYear}` : ''}`
+                  : selectedYear || 'All Recorded Months',
+              },
+            ]}
+          />
+
           <div className="card" style={{ marginBottom: 20 }}>
             <div className="card-header">
               <div>
                 <div className="card-title">
                   {report.student.full_name} ({report.student.enrollment_no})
                 </div>
-                <div className="card-subtitle">
-                  Department: {report.student.department_name}
-                </div>
+                <div className="card-subtitle">Department of {report.student.department_name}</div>
               </div>
               <div className="table-actions">
                 <StatusBadge
@@ -450,9 +705,10 @@ export default function StudentReportsPage() {
                   variant={report.student.is_active ? 'success' : 'danger'}
                   dot
                 />
-                {!report.has_no_records ? (
-                  <StandingBadge percentage={report.overall_attendance_percentage} />
-                ) : null}
+                <ReportStatusBadge
+                  percentage={report.overall_attendance_percentage}
+                  totalLectures={report.total_lectures_conducted}
+                />
               </div>
             </div>
 
@@ -470,21 +726,19 @@ export default function StudentReportsPage() {
                 <div className="detail-item-value">{report.student.department_name}</div>
               </div>
               <div>
-                <div className="detail-item-label">Semester &amp; Division</div>
+                <div className="detail-item-label">Semester</div>
                 <div className="detail-item-value">
-                  {report.student.semester
-                    ? `Semester ${report.student.semester} · Division ${report.student.division}`
-                    : 'Not Currently Enrolled'}
+                  {report.student.semester ? `Semester ${report.student.semester}` : '—'}
                 </div>
               </div>
               <div>
-                <div className="detail-item-label">Roll Number</div>
-                <div className="detail-item-value mono-cell">
-                  {report.student.roll_number || '—'}
+                <div className="detail-item-label">Division</div>
+                <div className="detail-item-value">
+                  {report.student.division ? `Division ${report.student.division}` : '—'}
                 </div>
               </div>
               <div>
-                <div className="detail-item-label">Academic Year Scope</div>
+                <div className="detail-item-label">Academic Year</div>
                 <div className="detail-item-value mono-cell">
                   {report.year_label || 'All Years'}
                 </div>
@@ -499,42 +753,48 @@ export default function StudentReportsPage() {
                 report.overall_attendance_percentage
               )}, which is ${(75 - report.overall_attendance_percentage).toFixed(
                 2
-              )}% below the 75.00% minimum requirement.`}
+              )}% below the 75.00% minimum threshold.`}
             />
           ) : null}
 
           {report.has_no_records ? (
             <AlertBanner
               type="info"
-              message="No closed lecture attendance records were found for this student in the selected filter range."
+              message="No closed lecture attendance records were found for this student in the selected filter scope."
             />
           ) : null}
 
           <div className="stats-grid-4" style={{ marginBottom: 24 }}>
             <StatCard
-              label="Total Lectures"
+              label="Total Lectures Conducted"
               value={report.total_lectures_conducted}
-              sub="Closed sessions in scope"
+              hint="Closed sessions in scope"
             />
             <StatCard
-              label="Present Lectures"
+              label="Total Present"
               value={report.total_present}
-              sub="Marked present"
+              hint="Present marks recorded"
               variant="success"
             />
             <StatCard
-              label="Absent Lectures"
+              label="Total Absent"
               value={report.total_absent}
-              sub="Marked absent / missed"
-              variant={report.total_absent > 0 ? 'danger' : 'neutral'}
+              hint="Absent / missed sessions"
+              variant={report.total_absent > 0 ? 'danger' : 'default'}
             />
             <StatCard
-              label="Overall Attendance %"
+              label="Overall Attendance Percentage"
               value={formatPercent(report.overall_attendance_percentage)}
-              sub={report.has_shortage ? 'Below 75% requirement' : 'Policy compliant'}
+              hint={
+                report.has_no_records
+                  ? 'No closed lectures yet'
+                  : report.has_shortage
+                  ? 'Shortage (<75%)'
+                  : 'Meets 75% requirement'
+              }
               variant={
                 report.has_no_records
-                  ? 'neutral'
+                  ? 'default'
                   : report.overall_attendance_percentage >= 75
                   ? 'success'
                   : 'warning'
@@ -547,7 +807,7 @@ export default function StudentReportsPage() {
               <div className="card-header">
                 <div>
                   <div className="card-title">Subject-wise Attendance %</div>
-                  <div className="card-subtitle">Comparison across enrolled subjects</div>
+                  <div className="card-subtitle">Subject performance across closed sessions</div>
                 </div>
               </div>
               {report.subject_wise.length === 0 ? (
@@ -590,8 +850,8 @@ export default function StudentReportsPage() {
             <div className="card">
               <div className="card-header">
                 <div>
-                  <div className="card-title">Monthly Attendance Trend</div>
-                  <div className="card-subtitle">Month-by-month performance across academic year</div>
+                  <div className="card-title">Monthly Attendance Percentage Trend</div>
+                  <div className="card-subtitle">Month-by-month attendance trajectory</div>
                 </div>
               </div>
               {report.monthly_breakdown.length === 0 ? (
@@ -636,8 +896,10 @@ export default function StudentReportsPage() {
           <div className="card" style={{ marginBottom: 24 }}>
             <div className="card-header">
               <div>
-                <div className="card-title">Subject-wise Attendance Breakdown</div>
-                <div className="card-subtitle">Computed from closed lectures on active enrollment dates</div>
+                <div className="card-title">Subject-wise Attendance Table</div>
+                <div className="card-subtitle">
+                  Excellent (&ge;90%), Good (75%–89.99%), Shortage (&lt;75%)
+                </div>
               </div>
             </div>
             <DataTable
@@ -652,7 +914,9 @@ export default function StudentReportsPage() {
             <div className="card-header">
               <div>
                 <div className="card-title">Monthly Attendance Breakdown</div>
-                <div className="card-subtitle">Chronological monthly totals within selected academic year</div>
+                <div className="card-subtitle">
+                  Month-by-month totals calculated strictly from closed lectures in each month
+                </div>
               </div>
             </div>
             <DataTable
@@ -666,15 +930,55 @@ export default function StudentReportsPage() {
           <div className="card">
             <div className="card-header">
               <div>
-                <div className="card-title">Present &amp; Absent Lecture History</div>
-                <div className="card-subtitle">Session-by-session ledger matching selected filters</div>
+                <div className="card-title">Daily Attendance History</div>
+                <div className="card-subtitle">
+                  {filteredHistory.length} session record(s) matching selected scope
+                </div>
+              </div>
+
+              <div className="table-actions no-print">
+                <select
+                  aria-label="Filter history by subject"
+                  className="form-control"
+                  value={historySubjectFilter}
+                  onChange={(e) => {
+                    setHistorySubjectFilter(e.target.value);
+                    setHistoryPage(1);
+                  }}
+                >
+                  <option value="">All Subjects</option>
+                  {report.subject_wise.map((s) => (
+                    <option key={s.subject_id} value={s.subject_code}>
+                      {s.subject_code} · {s.subject_name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Filter history by status"
+                  className="form-control"
+                  value={historyStatusFilter}
+                  onChange={(e) => {
+                    setHistoryStatusFilter(e.target.value);
+                    setHistoryPage(1);
+                  }}
+                >
+                  <option value="">All Statuses</option>
+                  <option value="PRESENT">Present Only</option>
+                  <option value="ABSENT">Absent Only</option>
+                </select>
               </div>
             </div>
+
             <DataTable
               columns={historyCols}
-              rows={report.history}
+              rows={pagedHistory}
               rowKey={(r) => r.lecture_id}
-              emptyTitle="No lecture history entries"
+              page={historyPage}
+              totalPages={totalHistoryPages}
+              totalItems={filteredHistory.length}
+              onPageChange={setHistoryPage}
+              emptyTitle="No daily attendance history entries"
+              emptyDescription="Adjust filters above if a specific subject or month has zero closed lectures."
             />
           </div>
         </>

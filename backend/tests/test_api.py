@@ -431,3 +431,88 @@ def test_production_settings_and_tls_configuration():
     assert prod.effective_ssl_mode == "REQUIRED"
     connect_args = _build_connect_args(prod)
     assert connect_args["ssl_disabled"] is False
+
+
+def test_complete_reporting_and_export_endpoints(client: TestClient):
+    admin_headers = _auth_header(_login(client, "admin", "Admin@1234"))
+    sharma_headers = _auth_header(_login(client, "prof.sharma", "Prof@1234"))
+    iyer_headers = _auth_header(_login(client, "prof.iyer", "Prof@1234"))
+
+    # 1. Student monthly breakdown endpoint
+    s_monthly = client.get("/api/reports/student/1/monthly", headers=admin_headers)
+    assert s_monthly.status_code == 200
+    sm_body = s_monthly.json()
+    assert sm_body["student"]["student_id"] == 1
+    assert sm_body["total_months"] >= 1
+    assert sm_body["overall_attendance_percentage"] == 100.0
+    assert sm_body["monthly_breakdown"][0]["present_count"] == 6
+
+    # 2. Monthly report includes total_students, shortage_students, monthly_overview
+    m_rep = client.get(
+        "/api/reports/monthly?year=2025&month=8&semester=3&division=A",
+        headers=admin_headers,
+    )
+    assert m_rep.status_code == 200
+    mr = m_rep.json()
+    assert mr["total_students"] == len(mr["student_rows"]) >= 7
+    assert len(mr["monthly_overview"]) >= 1
+    assert mr["students_below_75_count"] == len(mr["shortage_students"])
+
+    # Empty month still lists enrolled active students safely with 0 lectures (no division by zero)
+    empty_m = client.get(
+        "/api/reports/monthly?year=2026&month=12&semester=3&division=A",
+        headers=admin_headers,
+    )
+    assert empty_m.status_code == 200
+    em = empty_m.json()
+    assert em["total_working_lectures"] == 0
+    assert em["average_attendance_percentage"] == 0.0
+    assert em["total_students"] >= 7
+    assert all(r["attendance_percentage"] == 0.0 and r["has_no_records"] for r in em["student_rows"])
+
+    # 3. Subject detailed report + RBAC check (Subject 1 is CS301 taught by Sharma, not Iyer)
+    sub_rep = client.get(
+        "/api/reports/subject?subject_id=1&semester=3&division=A",
+        headers=admin_headers,
+    )
+    assert sub_rep.status_code == 200
+    sr = sub_rep.json()
+    assert sr["subject_code"] == "CS301"
+    assert sr["total_lectures"] >= 4
+    assert sr["total_students"] == len(sr["student_rows"]) >= 7
+    assert client.get("/api/reports/subject?subject_id=1", headers=sharma_headers).status_code == 200
+    assert client.get("/api/reports/subject?subject_id=1", headers=iyer_headers).status_code == 403
+
+    # 4. Attendance history endpoint
+    hist = client.get(
+        "/api/reports/attendance-history?student_id=1&year=2025&month=8",
+        headers=admin_headers,
+    )
+    assert hist.status_code == 200
+    hb = hist.json()
+    assert hb["total"] == 6
+    assert hb["present_count"] == 6
+    assert hb["absent_count"] == 0
+
+    # 5. Unified CSV exports
+    for query in [
+        "report_type=student&student_id=1",
+        "report_type=monthly&year=2025&month=8&semester=3&division=A",
+        "report_type=subject&subject_id=1&semester=3&division=A",
+        "report_type=attendance_history&student_id=1",
+    ]:
+        csv_res = client.get(f"/api/reports/export/csv?{query}", headers=admin_headers)
+        assert csv_res.status_code == 200, csv_res.text
+        assert "text/csv" in csv_res.headers["content-type"]
+        assert len(csv_res.text.strip()) > 20
+
+    # 6. Unified PDF exports (student, monthly, subject) return genuine %PDF bytes
+    for query in [
+        "report_type=student&student_id=1",
+        "report_type=monthly&year=2025&month=8&semester=3&division=A",
+        "report_type=subject&subject_id=1&semester=3&division=A",
+    ]:
+        pdf_res = client.get(f"/api/reports/export/pdf?{query}", headers=admin_headers)
+        assert pdf_res.status_code == 200, pdf_res.text
+        assert pdf_res.headers["content-type"].startswith("application/pdf")
+        assert pdf_res.content[:5] == b"%PDF-"

@@ -89,14 +89,29 @@ export const reportsApi = {
     }),
   getStudentIndividualReport: (studentId, params) =>
     api.get(`/reports/student/${studentId}`, { params }),
+  getStudentMonthlyReport: (studentId, params) =>
+    api.get(`/reports/student/${studentId}/monthly`, { params }),
   exportStudentIndividualCsv: (studentId, params) =>
     api.get(`/reports/student/${studentId}/export`, {
       params,
       responseType: 'blob',
     }),
   getMonthlyReport: (params) => api.get('/reports/monthly', { params }),
+  getSubjectReport: (params) => api.get('/reports/subject', { params }),
+  getAttendanceHistoryReport: (params) =>
+    api.get('/reports/attendance-history', { params }),
   exportMonthlyCsv: (params) =>
     api.get('/reports/monthly/export', {
+      params,
+      responseType: 'blob',
+    }),
+  exportUnifiedCsv: (params) =>
+    api.get('/reports/export/csv', {
+      params,
+      responseType: 'blob',
+    }),
+  exportPdf: (params) =>
+    api.get('/reports/export/pdf', {
       params,
       responseType: 'blob',
     }),
