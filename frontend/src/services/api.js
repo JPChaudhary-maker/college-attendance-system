@@ -47,6 +47,13 @@ function resolveApiConfiguration() {
   const currentHost = isBrowser ? window.location.hostname : '';
 
   if (configured) {
+    if (configured.includes('dashboard.render.com')) {
+      return {
+        baseUrl: '/api',
+        configError:
+          'VITE_API_BASE_URL is pointing to dashboard.render.com instead of your live .onrender.com backend URL. Update it in Vercel Environment Variables and redeploy.',
+      };
+    }
     return { baseUrl: normalizeConfiguredApiUrl(configured), configError: '' };
   }
 
@@ -70,7 +77,7 @@ const api = axios.create({
   headers: {
     'Content-Type': 'application/json',
   },
-  timeout: 20000,
+  timeout: 45000,
 });
 
 api.interceptors.request.use(
