@@ -16,8 +16,8 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
-def _materialize_ssl_ca_path(settings_obj: Settings) -> str:
-    """Resolve an existing CA file path or materialize DB_SSL_CA_PEM cleanly."""
+def _materialize_ssl_ca_path(settings_obj: Settings, ssl_mode: str = "") -> str:
+    """Resolve an explicit CA file/PEM or fall back to system CA only when verifying certs."""
     if settings_obj.DB_SSL_CA.strip():
         return settings_obj.DB_SSL_CA.strip()
 
@@ -32,9 +32,10 @@ def _materialize_ssl_ca_path(settings_obj: Settings) -> str:
             pass
         return str(ca_path)
 
-    system_ca = Path("/etc/ssl/certs/ca-certificates.crt")
-    if system_ca.exists():
-        return str(system_ca)
+    if ssl_mode in {"VERIFY_CA", "VERIFY_IDENTITY"}:
+        system_ca = Path("/etc/ssl/certs/ca-certificates.crt")
+        if system_ca.exists():
+            return str(system_ca)
     return ""
 
 
@@ -42,14 +43,19 @@ def _build_connect_args(settings_obj: Settings) -> dict[str, Any]:
     """Build mysql-connector-python TLS connection arguments for hosted MySQL."""
     connect_args: dict[str, Any] = {}
     ssl_mode = settings_obj.effective_ssl_mode
-    ca_path = _materialize_ssl_ca_path(settings_obj)
+    ca_path = _materialize_ssl_ca_path(settings_obj, ssl_mode=ssl_mode)
 
     if ssl_mode == "DISABLED":
         connect_args["ssl_disabled"] = True
         return connect_args
 
-    if ssl_mode in {"PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"} or settings_obj.DB_SSL_CA_PEM.strip() or settings_obj.DB_SSL_CA.strip():
+    if (
+        ssl_mode in {"PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"}
+        or settings_obj.DB_SSL_CA_PEM.strip()
+        or settings_obj.DB_SSL_CA.strip()
+    ):
         connect_args["ssl_disabled"] = False
+        connect_args["use_pure"] = True
         if ca_path:
             connect_args["ssl_ca"] = ca_path
         if ssl_mode in {"VERIFY_CA", "VERIFY_IDENTITY"}:
@@ -107,7 +113,18 @@ def test_db_connection() -> dict[str, str]:
                 "version": str(result["db_version"]),
             }
     except SQLAlchemyError as exc:
-        logger.error("Database connection check failed: %s", exc.__class__.__name__)
+        orig = getattr(exc, "orig", exc)
+        err_no = getattr(orig, "errno", None)
+        err_msg = getattr(orig, "msg", None) or type(orig).__name__
+        logger.error(
+            "Database connection check failed (%s, target=%s:%s/%s, errno=%s): %s",
+            exc.__class__.__name__,
+            host,
+            port,
+            db_name,
+            err_no,
+            err_msg,
+        )
         raise RuntimeError(
-            f"Unable to connect to MySQL database '{db_name}' at {host}:{port}."
+            f"Unable to connect to MySQL database '{db_name}' at {host}:{port} (errno={err_no})."
         ) from exc

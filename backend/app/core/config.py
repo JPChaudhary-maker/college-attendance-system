@@ -89,13 +89,19 @@ class Settings(BaseSettings):
         if self.DATABASE_URL.strip():
             parsed = urlparse(self.DATABASE_URL.strip())
             return (
-                parsed.hostname or self.DB_HOST,
+                (parsed.hostname or self.DB_HOST).strip(),
                 int(parsed.port or 3306),
-                unquote(parsed.username or self.DB_USER),
-                unquote(parsed.password or self.DB_PASSWORD),
-                parsed.path.lstrip("/") or self.DB_NAME,
+                unquote(parsed.username or self.DB_USER).strip(),
+                unquote(parsed.password or self.DB_PASSWORD).strip(),
+                (parsed.path.lstrip("/") or self.DB_NAME).strip(),
             )
-        return (self.DB_HOST, int(self.DB_PORT), self.DB_USER, self.DB_PASSWORD, self.DB_NAME)
+        return (
+            self.DB_HOST.strip(),
+            int(self.DB_PORT),
+            self.DB_USER.strip(),
+            self.DB_PASSWORD.strip(),
+            self.DB_NAME.strip(),
+        )
 
     @property
     def sqlalchemy_database_url(self) -> URL:
